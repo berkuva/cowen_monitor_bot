@@ -3,7 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from daily_digest import analogs, daily_candidate, features, market, stabilize
+from daily_digest import confirmation_clock, readiness, historical_buy_timing, analogs, daily_candidate, features, market, stabilize
 from digest_evidence import cowen_context
 
 
@@ -55,6 +55,34 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(daily_candidate("BUY", 1, 80, [])[0], "HODL")
         self.assertEqual(daily_candidate("SELL", -1, 20, [])[0], "HODL")
         self.assertEqual(daily_candidate("SELL", -1, 35, ["down"])[0], "SELL")
+
+    def test_clock_includes_lock_and_intermediate_hold(self):
+        day = date(2026, 11, 29)
+        state = {"signal": "HODL", "since": day.isoformat(), "pending": "BUY", "count": 2}
+        earliest, note = confirmation_clock(state, day, "BUY")
+        self.assertEqual(earliest, day+timedelta(days=7))
+        self.assertIn("추가 1일", note)
+        state.update(signal="SELL", pending=None, count=0)
+        self.assertEqual(confirmation_clock(state, day, "BUY")[0], day+timedelta(days=14))
+        self.assertIn("추가 확인 0일", confirmation_clock(state, day, "SELL")[1])
+
+    def test_readiness_unknown_and_separate_horizons(self):
+        day = date(2026, 11, 29)
+        state = {"signal":"HODL", "since":day.isoformat()}
+        text = readiness({7:(7,3,10),30:(4,6,10)}, state, day, [10]*90, 11, None, False, [])
+        self.assertIn("[충족] 7일 뒤 상승", text)
+        self.assertIn("[미충족] 30일 뒤 상승", text)
+        self.assertIn("[미확인] 공포", text)
+        self.assertIn("[미확인] 최근 14일", text)
+
+    def test_censored_buy_estimate(self):
+        today = date(2026, 11, 29)
+        anchors = [today-timedelta(days=200*i) for i in range(1,7)]
+        prices = {a+timedelta(days=i): 1000+(i if j<3 else -i)
+                  for j,a in enumerate(anchors) for i in range(-49,91)}
+        state = {"signal":"HODL","since":today.isoformat()}
+        self.assertIn("산출하기 어렵", historical_buy_timing(prices, anchors, today, state))
+        self.assertIn("2026-12-06", historical_buy_timing(prices, anchors[:5], today, state))
 
     def test_unsupported_quote_excluded(self):
         video = {"id":"test","title":"Bitcoin","published":"2026-11-28","age":1,

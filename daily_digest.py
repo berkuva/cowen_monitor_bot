@@ -99,21 +99,21 @@ def outlook(today, closes, spot):
         raise ValueError("Invalid historical price response")
     anchors = analogs(prices, today, features(closes))
     if len(anchors) < 5:
-        return 0, False, f"충분히 비슷한 사례가 {len(anchors)}개뿐이어서 단기 추정을 유보합니다."
+        return {}, [], prices, f"충분히 비슷한 사례가 {len(anchors)}개뿐이어서 단기 추정을 유보합니다."
     lines = [f"7일·30일 수익률, 30일 변동성, 90일 고점 대비 낙폭이 비슷했던 과거 {len(anchors)}개 시점을 골랐습니다."]
-    votes = []
+    counts = {}
     for horizon in (7, 30):
         returns = [prices[a+timedelta(days=horizon)]/prices[a]-1 for a in anchors]
         mid = median(returns)
         low, _, high = quantiles(returns, n=4, method="inclusive")
         up = sum(r > 0 for r in returns)
         down = sum(r < 0 for r in returns)
-        votes.append(1 if up/len(returns) >= .7 else -1 if down/len(returns) >= .7 else 0)
+        counts[horizon] = (up, down, len(returns))
         lines.append(f"{horizon}일 뒤 · 상승 {up}/{len(returns)}회, 중앙값 {mid:+.1%}. 현재가에 적용한 중앙값은 "
                      f"{spot*(1+mid):,.0f}달러, 가운데 절반의 범위는 {spot*(1+low):,.0f}~{spot*(1+high):,.0f}달러입니다.")
     lines.append("유사도순 비교 날짜  " + ", ".join(d.isoformat() for d in anchors))
     lines.append("과거 사례의 분포이며 예측 확률로 검증된 수치는 아닙니다. 출처  https://www.blockchain.com/explorer/charts/market-price")
-    return votes[0] if votes[0] == votes[1] else 0, True, "\n".join(lines)
+    return counts, anchors, prices, "\n".join(lines)
 
 
 def sentiment(today):
@@ -159,6 +159,129 @@ def stabilize(previous, day, candidate):
     return {"signal": current, "since": since.isoformat(), "pending": target if count else None, "count": count}
 
 
+def confirmation_clock(state, day, side):
+    """Project the actual state machine with this side qualifying every future day."""
+    if state["signal"] == side:
+        return day, "이미 활성 · 추가 확인 0일"
+    simulation = {**state, "day": day.isoformat()}
+    opposite = state["signal"] != "HODL"
+    first_target = "HODL" if opposite else side
+    count = min(3, state.get("count", 0)) if state.get("pending") == first_target else 0
+    lock = max(0, 7 - (day-date.fromisoformat(state["since"])).days)
+    details = f"{LABELS[first_target]} 전환 확인 {count}/3일 · 추가 {3-count}일 · 현 신호 최소 유지기간 잔여 {lock}일"
+    if opposite:
+        details += f". 보유 전환 후 {LABELS[side]} 조건을 다시 3일 확인하며 보유를 최소 7일 유지합니다"
+    for offset in range(1, 16):
+        future = day + timedelta(days=offset)
+        simulation = {**stabilize(simulation, future, side), "day": future.isoformat()}
+        if simulation["signal"] == side:
+            return future, details
+    raise RuntimeError("Signal transition exceeded its maximum confirmation window")
+
+
+def readiness(counts, state, day, closes, spot, mood, reviewed, views):
+    fast, slow = mean(closes[:20]), mean(closes[:50])
+    result = []
+    for side in ("BUY", "SELL"):
+        buy = side == "BUY"
+        symbol = ">" if buy else "<"
+        tests = [(spot > fast if buy else spot < fast, f"현재가 {spot:,.0f} {symbol} 20일선 {fast:,.0f}달러"),
+                 (fast > slow if buy else fast < slow, f"20일선 {fast:,.0f} {symbol} 50일선 {slow:,.0f}달러")]
+        for horizon in (7, 30):
+            tally = counts.get(horizon)
+            direction = "상승" if buy else "하락"
+            value = f"{horizon}일 뒤 {direction} 사례 ≥ 70%"
+            met = None
+            if tally:
+                same = tally[0 if buy else 1]
+                met = same / tally[2] >= .7
+                value += f" (현재 {same}/{tally[2]}회)"
+            tests.append((met, value))
+        tests.append((None if mood is None else mood < 75 if buy else mood > 25,
+                      f"공포·탐욕 지수 {'< 75' if buy else '> 25'} (현재 {mood if mood is not None else '미확인'})"))
+        tests.append((None if not reviewed else ("down" if buy else "up") not in views,
+                      "최근 14일 코웬 단기 발언 검토 · 반대 방향 전망 없음"))
+        earliest, clock = confirmation_clock(state, day, side)
+        lines = [f"{LABELS[side]} 시작 조건"]
+        for met, rule in tests:
+            mark = "미확인" if met is None else "충족" if met else "미충족"
+            lines.append(f"[{mark}] {rule}")
+        lines.append(clock)
+        if state["signal"] != side:
+            lines.append(f"내일부터 조건이 매일 충족될 때 가장 빠른 시작일 {earliest} (한국시간)")
+        result.append("\n".join(lines))
+    return "\n\n".join(result)
+
+
+def historical_buy_timing(prices, anchors, today, state):
+    if state["signal"] == "BUY":
+        return f"매수 신호는 {state['since']}부터 활성 상태입니다."
+    waits, complete = [], 0
+    for anchor in anchors:
+        # Need all closes from before the anchor through a full follow-up period.
+        values = [prices.get(anchor+timedelta(days=i)) for i in range(-49, 91)]
+        if None in values or anchor+timedelta(days=90) >= today:
+            continue
+        complete += 1
+        streak = 0
+        for offset in range(1, 91):
+            i = offset + 49
+            aligned = values[i] > mean(values[i-20:i]) > mean(values[i-50:i])
+            streak = streak+1 if aligned else 0
+            if streak == 3:
+                waits.append(offset)
+                break
+    if complete < 5 or 2*len(waits) <= complete:
+        return f"매수 시작 예상일은 아직 산출하기 어렵습니다. 과거 유사 사례 {complete}개 중 {len(waits)}개에서만 90일 안에 상승 추세가 3일 연속 확인됐습니다."
+    # Non-hits are right-censored after 90 days and remain in the median denominator.
+    ordered = sorted(waits)
+    lag = math.ceil((ordered[(complete-1)//2]+ordered[complete//2])/2)
+    earliest, _ = confirmation_clock(state, today, "BUY")
+    estimate = max(earliest, today+timedelta(days=lag))
+    return (f"매수 시작 점검 예상일 {estimate}. 유사 사례 {complete}개 중 {len(waits)}개에서 90일 안에 "
+            f"가격이 20일선 위, 20일선이 50일선 위인 상태가 3일 연속 나타났습니다. "
+            f"전체 표본 기준 중앙 대기기간은 {lag}일입니다. 심리·코웬 발언·다른 조건의 미래 값은 알 수 없어 실제 매수일은 달라질 수 있습니다.")
+
+
+def cycle_exit(prices):
+    # A long-horizon planning benchmark for the user's 2028 cycle, independent of daily SELL.
+    boundaries = [date.fromisoformat(x) for x in ("2012-11-28", "2016-07-09", "2020-05-11", "2024-04-20")]
+    tip = int(fetch("https://mempool.space/api/blocks/tip/height"))
+    if tip < 840000:
+        raise ValueError("Stale block height")
+    if tip < 1050000:
+        event = (datetime.now(timezone.utc) + timedelta(minutes=10*(1050000-tip))).date()
+        basis = f"현재 블록 {tip:,}에서 10분마다 한 블록이 나온다고 가정한 반감기 {event}"
+    else:
+        with urlopen("https://mempool.space/api/block-height/1050000", timeout=15) as response:
+            block_hash = response.read().decode().strip()
+        if not re.fullmatch("[0-9a-f]{64}", block_hash):
+            raise ValueError("Invalid halving block hash")
+        block = fetch("https://mempool.space/api/block/"+block_hash)
+        if block["height"] != 1050000:
+            raise ValueError("Unexpected halving block")
+        event = datetime.fromtimestamp(block["timestamp"], timezone.utc).date()
+        boundaries.append(event)
+        basis = f"실제 반감기 {event}"
+    peaks, lags = [], []
+    for start, end in zip(boundaries, boundaries[1:]):
+        days = [d for d in prices if start <= d < end]
+        if len(days) < .99*(end-start).days:
+            return "과거 사이클 시세가 불완전해 분할 매도 완료 점검일을 산출하지 못했습니다."
+        peak = max(days, key=prices.get)
+        peaks.append(peak.isoformat())
+        lags.append((peak-start).days)
+    target = event + timedelta(days=round(median(lags)))
+    early = event + timedelta(days=min(lags))
+    late = event + timedelta(days=max(lags))
+    return (f"2028년 반감기 사이클의 분할 매도 완료 점검일 {target}. "
+            f"{basis}에 완료된 {len(lags)}개 사이클의 반감기~일별 최고가 간격 "
+            f"({', '.join(map(str,lags))}일)의 중앙값을 더했습니다. 각 반감기부터 다음 반감기 전날까지의 최고가 날짜는 {', '.join(peaks)}입니다. "
+            f"과거 최단·최장 간격을 적용한 범위는 {early}~{late}입니다. "
+            "표본이 작아 실제 고점은 범위를 벗어날 수 있습니다. 전량 매도 여부는 그때의 신호와 함께 검토합니다. "
+            "블록 출처  https://mempool.space/halving")
+
+
 def run(root, preview=False):
     local = datetime.now(KST)
     day = local.date().isoformat()
@@ -172,15 +295,22 @@ def run(root, preview=False):
     except (OSError, ValueError, KeyError, TypeError):
         mood, mood_note = None, "최신 공포·탐욕 지수를 확인할 수 없습니다."
     try:
-        analog, enough, scenarios = outlook(market_day, closes, spot)
+        counts, anchors, prices, scenarios = outlook(market_day, closes, spot)
     except (OSError, ValueError, KeyError, TypeError):
-        analog, enough, scenarios = 0, False, "과거 일별 시세를 확인할 수 없어 단기 추정을 유보합니다."
+        counts, anchors, prices, scenarios = {}, [], {}, "과거 일별 시세를 확인할 수 없어 단기 추정을 유보합니다."
     reviewed, views, comments = cowen_context(root, market_day)
-    if reviewed and enough and mood is not None:
+    if reviewed and counts and mood is not None:
+        analog = 0
+        if all(up/total >= .7 for up, _, total in counts.values()):
+            analog = 1
+        elif all(down/total >= .7 for _, down, total in counts.values()):
+            analog = -1
         candidate, reason = daily_candidate(trend, analog, mood, views)
     else:
         candidate, reason = None, "최신 자막 검토, 과거 비교 또는 심리 자료가 부족해 기존 판단을 유지합니다."
     state = stabilize(previous, local.date(), candidate)
+    if previous.get("day") == day and "since" in previous:
+        state = previous  # A same-day preview cannot advance or erase an emailed streak.
     label = state["signal"]
     pending = state["pending"]
     headline = f"현재 판단은 {LABELS[label]}입니다. 유지 기준일은 {state['since']}입니다."
@@ -189,7 +319,13 @@ def run(root, preview=False):
     raw = LABELS[candidate] if candidate else "자료 부족"
     levels = (f"다음 일봉에서 살펴볼 가격은 최근 20일 최고 종가 {max(closes[:20]):,.0f}달러와 "
               f"최저 종가 {min(closes[:20]):,.0f}달러입니다. 위로 돌파하면 반등 강도를, 아래로 이탈하면 추가 하락 위험을 다시 점검합니다.")
-    body = "\n\n".join([headline, f"오늘의 관찰 결과 · {raw}\n{reason}", "현물 시장과 위험\n" + report,
+    checklist = readiness(counts, state, local.date(), closes, spot, mood, reviewed, views)
+    estimate = historical_buy_timing(prices, anchors, local.date(), state)
+    try:
+        exit_plan = cycle_exit(prices) if prices else "과거 시세를 확인할 수 없어 사이클 매도 완료 점검일을 유보합니다."
+    except (OSError, ValueError, KeyError, TypeError):
+        exit_plan = "블록 정보를 확인할 수 없어 2028년 사이클의 분할 매도 완료 점검일을 유보합니다."
+    body = "\n\n".join([headline, checklist, estimate, exit_plan, f"오늘의 관찰 결과 · {raw}\n{reason}", "현물 시장과 위험\n" + report,
                        "시장 심리\n" + mood_note, "앞으로 7일·30일의 시나리오\n" + scenarios + "\n" + levels,
                        "코웬의 최근 비트코인 발언 · 최신 영상순\n" + comments,
                        "판단 기준 · 가격 추세와 두 기간의 유사 사례(각각 70% 이상)가 일치해야 합니다. "
