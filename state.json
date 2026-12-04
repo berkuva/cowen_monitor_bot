@@ -48,7 +48,18 @@
     "HqfuQ7TZhDM",
     "No0vAtraNq0"
   ],
-  "pending_uploads": {},
+  "pending_uploads": {
+    "7Y5evXvChrM": {
+      "id": "7Y5evXvChrM",
+      "channel_id": "UCRvqjQPSeaWn-uEx-w0XOIg",
+      "title": "Bitcoin Capitulation LIVE SHOW!",
+      "published": "2026-12-04T20:08:22+00:00",
+      "published_source": "YouTube RSS atom:published",
+      "updated": "2026-12-04T20:08:54+00:00",
+      "url": "https://www.youtube.com/watch?v=7Y5evXvChrM",
+      "description": "Into The Cryptoverse Premium BLACK Friday Sale (use discount code blackfriday for 50% off your 1st invoice - offer expires December 4th):\nhttps://intothecryptoverse.com\n\nFor research reports (free), consulting, scheduling me to speak at a conference, check out:\nhttps://www.benjamincowen.com/\n\nMerch:\nhttps://store.intothecryptoverse.com/"
+    }
+  },
   "speaker_filtered_ids": [
     "QJqi3K_V_Os"
   ]
