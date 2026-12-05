@@ -9,6 +9,7 @@ from statistics import mean, median, pstdev, quantiles
 from urllib.request import Request, urlopen
 
 from archive_store import write_json
+import bottom_watch
 from monitor import send_mail
 from digest_evidence import cowen_context
 from whale_metrics import exchange_note, network_note
@@ -441,4 +442,10 @@ if __name__ == "__main__":
     parser.add_argument("--archive", required=True, type=Path)
     parser.add_argument("--preview", action="store_true")
     args = parser.parse_args()
+    if not args.preview:
+        try:
+            print("BTC bottom watch:", bottom_watch.check(args.archive, fetch, send_mail))
+        except Exception as exc:
+            # Keep daily email independent. The next poll replays unprocessed candles.
+            print(f"::warning::BTC bottom watch deferred ({type(exc).__name__}: {exc})")
     run(args.archive, args.preview)
