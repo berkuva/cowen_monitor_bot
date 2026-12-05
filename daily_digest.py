@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 from archive_store import write_json
 from monitor import send_mail
 from digest_evidence import cowen_context
+from whale_metrics import exchange_note, network_note
 
 KST = timezone(timedelta(hours=9))
 BTC = "https://api.exchange.coinbase.com/products/BTC-USD"
@@ -212,7 +213,15 @@ def whale_section(root, today):
                 note += f" · {label} 대비 {count-past:+,}개"
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         note = "1,000 BTC 이상 보유 주소 수는 이번 발송에서 확인할 수 없습니다."
-    return ("비트코인 고래 활동\n" + score + "\n" + note +
+    try:
+        concentration = exchange_note(today)
+    except (OSError, KeyError, TypeError, ValueError):
+        concentration = "거래소 고래 비율 계산 보류 · 날짜가 일치하는 입금 원자료를 확인할 수 없습니다."
+    try:
+        transfers = network_note(fetch, today)
+    except (OSError, KeyError, TypeError, ValueError):
+        transfers = "고액 전송 비중 계산 보류 · 같은 날짜의 거래 건수와 금액을 확인할 수 없습니다."
+    return ("비트코인 고래 활동\n" + score + "\n" + concentration + "\n" + transfers + "\n" + note +
             "\n주소 수에는 거래소·수탁 주소가 포함될 수 있습니다. 주소 수 증감만으로 매수·매도 방향을 단정하기 어렵습니다."
             "\n온체인 출처  https://algoros.ai/metrics/addresses-1k-btc/")
 

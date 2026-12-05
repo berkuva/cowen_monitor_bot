@@ -103,7 +103,8 @@ class DigestTest(unittest.TestCase):
             path.write_text(json.dumps(record))
             self.assertEqual(cowen_whale_reading(root, day)[1:], ("0.65", "new", 39))
 
-    def test_daily_large_addresses_exclude_partial_day_and_handle_outage(self):
+    @patch("daily_digest.exchange_note", side_effect=OSError)
+    def test_daily_large_addresses_exclude_partial_day_and_handle_outage(self, _exchange):
         data = {"name":"addresses-1k-btc", "sample":False, "points":[
             ["2026-11-27", 50000, 1990], ["2026-12-03", 50000, 2000],
             ["2026-12-04", 50000, 2005], ["2026-12-05", 50000, 8888]]}
