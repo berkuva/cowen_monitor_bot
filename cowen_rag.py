@@ -27,6 +27,8 @@ For each substantive claim, cite the returned citation_markdown or source_url ne
 Use the video's publication date for relative dates and distinguish Cowen's statements
 from your inferences. A forecast is his historical opinion, not an established outcome.
 Never invent prices, dates, quotes, timestamps, links or chart details.
+For a precise statement cite, call read_cowen_video with the video_id and exact source wording in quote.
+Use its returned time link. When no timed match exists, disclose the timing limitation.
 Read surrounding passages when an excerpt is ambiguous. Search multiple formulations
 for conceptual questions. For changes over time, use timeline mode and read the relevant
 videos; retrieval is a sample, not an exhaustive review. Do not infer that a claim was
@@ -310,7 +312,7 @@ class RagArchive:
         return {"videos": videos[offset:offset + limit], "total": len(videos),
                 "next_offset": offset + limit if offset + limit < len(videos) else None}
 
-    def read_video(self, video_id, *, start_passage=0, passage_count=6, at_seconds=None):
+    def read_video(self, video_id, *, start_passage=0, passage_count=6, at_seconds=None, quote=None):
         identifier(video_id)
         if not isinstance(start_passage, int) or start_passage < 0 or not isinstance(passage_count, int) or not 1 <= passage_count <= 12:
             raise ValueError("Invalid passage pagination")
@@ -328,11 +330,51 @@ class RagArchive:
             if not timed:
                 raise ValueError("This transcript has no verified caption timestamps; use passage pagination")
             start_passage = max((i for i, start in timed if start <= at_seconds), default=0)
+        if quote is not None:
+            if not isinstance(quote, str) or not 1 <= len(quote.strip()) <= 500:
+                raise ValueError("Provide 1 to 500 characters from the transcript")
+            record = json.loads((self.root / "records" / (video_id + ".json")).read_text())
+            return locate_quote(record, quote)
         end = min(len(passages), start_passage + passage_count)
         return {"video": json.loads(row[0]), "sources": [citation(p) for p in passages[start_passage:end]],
                 "total_passages": len(passages), "start_passage": start_passage,
                 "next_passage": end if end < len(passages) else None,
                 "answer_instructions": INSTRUCTIONS}
+
+
+def locate_quote(record, quote):
+    """Locate spoken wording across caption boundaries without interpolating times."""
+    from bisect import bisect_right
+    import math
+    def normalize(text):
+        return " ".join(re.findall(r"\w+", text.casefold()))
+    needle = normalize(quote)
+    if not needle:
+        raise ValueError("Quote must contain words")
+    offsets, cues, parts, offset = [], [], [], 0
+    for cue in record["transcript"].get("segments") or []:
+        text = normalize(cue["text"])
+        if text:
+            offsets.append(offset)
+            cues.append(cue)
+            parts.append(text)
+            offset += len(text) + 1
+    joined = " ".join(parts)
+    matches = []
+    for found in re.finditer(r"(?<!\w)" + re.escape(needle) + r"(?!\w)", joined):
+        i = bisect_right(offsets, found.start()) - 1
+        j = bisect_right(offsets, found.end() - 1) - 1
+        starts = [c.get("start") for c in cues[i:j+1]]
+        if any(type(t) not in (int, float) or not math.isfinite(t) or t < 0 for t in starts):
+            continue
+        video = record["video"]
+        matches.append(citation({"video_id": video["id"], "title": video["title"],
+                                 "published_at": video["published"], "start_seconds": starts[0],
+                                 "text": " ".join(c["text"] for c in cues[i:j+1])}))
+        if len(matches) >= 12:
+            break
+    return {"video_id": record["video"]["id"], "sources": matches,
+            "note": "Matches link to the start of the first supporting caption. Empty means no verified timed match."}
 
 
 def evidence_excerpts(context):

@@ -35,6 +35,7 @@ TOOLS = [
      "inputSchema": schema({"video_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{11}$"},
                             "start_passage": {"type": "integer", "minimum": 0, "default": 0},
                             "passage_count": {"type": "integer", "minimum": 1, "maximum": 12, "default": 6},
+                            "quote": {"type": "string", "minLength": 1, "maxLength": 500, "description": "Find the exact caption timestamp for these transcript words, including across cues."},
                             "at_seconds": {"type": "number", "minimum": 0}}, ["video_id"])},
     {"name": "list_cowen_videos", "title": "List collected videos",
      "description": "List collected videos newest first, optionally by date or title. Includes transcript and timestamp availability. Only collected videos appear; use archive status to assess coverage.",

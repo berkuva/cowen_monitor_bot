@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import email.message
 import json
+import math
 import os
 import re
 import smtplib
@@ -87,29 +88,35 @@ def save_state(state: dict[str, Any]) -> None:
     )
 
 
-def clean_vtt(text: str) -> str:
-    lines: list[str] = []
-    previous = ""
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("WEBVTT") or line.startswith("NOTE"):
+def caption_bundle(rows, provider, *, scale=1, duration_key="duration", language="en", generated=None):
+    """Require a genuine start for every spoken cue before exposing time citations."""
+    texts, segments = [], []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("text"), str):
             continue
-        if "-->" in line or re.fullmatch(r"\d+", line):
+        text = row["text"].strip()
+        if not text:
             continue
-        line = re.sub(r"<[^>]+>", "", line)
-        line = re.sub(r"&amp;", "&", line)
-        line = re.sub(r"&quot;", '"', line)
-        line = re.sub(r"\s+", " ", line).strip()
-        if line and line != previous:
-            lines.append(line)
-            previous = line
-    return " ".join(lines)
+        texts.append(text)
+        start, duration = row.get("start"), row.get(duration_key)
+        if type(start) not in (int, float) or not math.isfinite(start) or start < 0:
+            continue
+        if duration is not None and (type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0):
+            continue
+        segments.append({"text": text, "start": start / scale,
+                         "duration": duration / scale if duration is not None else None})
+    if (len(segments) != len(texts) or any(a["start"] > b["start"] for a, b in zip(segments, segments[1:]))
+            or (len(segments) > 1 and segments[-1]["start"] == segments[0]["start"])):
+        segments = []
+    return {"text": " ".join(texts), "segments": segments, "provider": provider, "language": language,
+            "auto_generated": generated, "retrieved_at": now()}
 
 
 def get_transcript(video_url: str, *, with_metadata=False, hosted_only=False):
     """Download English captions, with hosted and direct fallbacks."""
     video_id = urllib.parse.parse_qs(urllib.parse.urlparse(video_url).query).get("v", [""])[0]
 
+    fallback = None
     errors = []
     # Prefer a hosted caption extractor because GitHub Actions IPs are often
     # blocked by YouTube. This endpoint currently returns both manual and
@@ -121,18 +128,16 @@ def get_transcript(video_url: str, *, with_metadata=False, hosted_only=False):
         try:
             data = json.loads(http_get(hosted_url, timeout=60).decode("utf-8"))
             if data.get("ok") and data.get("video", {}).get("id") == video_id:
-                transcript = " ".join(
-                    str(segment.get("text", "")).strip()
-                    for segment in data.get("segments", [])
-                    if isinstance(segment, dict) and str(segment.get("text", "")).strip()
-                )
-                if transcript:
-                    if with_metadata:
-                        return {"text": transcript, "provider": "youtubegpt.ai", "language": data.get("track", {}).get("language"),
-                                "auto_generated": data.get("track", {}).get("generated"), "retrieved_at": now(),
-                                "segments": [{"text": str(s.get("text", "")), "start": s.get("start", 0) / 1000,
-                                              "duration": (s.get("dur") or 0) / 1000} for s in data.get("segments", [])]}
-                    return transcript
+                track = data.get("track") or {}
+                bundle = caption_bundle(data.get("segments", []), "youtubegpt.ai", scale=1000,
+                                        duration_key="dur", language=track.get("language"),
+                                        generated=track.get("generated"))
+                if bundle["text"]:
+                    if not with_metadata:
+                        return bundle["text"]
+                    if bundle["segments"]:
+                        return bundle
+                    fallback = bundle
             errors.append({"provider": "youtubegpt.ai", "code": "invalid_or_empty_response"})
         except urllib.error.HTTPError as error:
             code = "http_error"
@@ -153,10 +158,25 @@ def get_transcript(video_url: str, *, with_metadata=False, hosted_only=False):
         except Exception as error:
             errors.append({"provider": "youtubegpt.ai", "code": type(error).__name__})
 
-    if hosted_only or any(e.get("code") == "access_restricted" for e in errors):
-        # Keep each historical request bounded so new uploads are never stuck
-        # behind long direct-YouTube retries on blocked cloud addresses.
-        result = transcript_result("", None, with_metadata)
+    restricted = any(e.get("code") == "access_restricted" for e in errors)
+    if video_id and not restricted:
+        hosted_url = "https://api.freetranscriptapi.com/v1/transcript?" + urllib.parse.urlencode(
+            {"video_url": video_id, "lang": "en"})
+        try:
+            data = json.loads(http_get(hosted_url, timeout=15))
+            bundle = caption_bundle(data.get("transcript", []), "freetranscriptapi.com",
+                                    language=data.get("language") or "en")
+            if bundle["text"]:
+                if not with_metadata:
+                    return bundle["text"]
+                if bundle["segments"]:
+                    return bundle
+                fallback = fallback or bundle
+        except Exception as error:
+            errors.append({"provider": "freetranscriptapi.com", "code": type(error).__name__})
+
+    if hosted_only or restricted:
+        result = fallback or transcript_result("", None, with_metadata)
         if with_metadata:
             result["errors"] = errors
         return result
@@ -168,11 +188,12 @@ def get_transcript(video_url: str, *, with_metadata=False, hosted_only=False):
             "-m",
             "yt_dlp",
             "--skip-download",
+            "--write-subs",
             "--write-auto-subs",
             "--sub-langs",
             "en.*,en",
             "--sub-format",
-            "vtt",
+            "json3",
             "--no-warnings",
             "--output",
             output_template,
@@ -182,51 +203,33 @@ def get_transcript(video_url: str, *, with_metadata=False, hosted_only=False):
             subprocess.run(command, check=False, capture_output=True, text=True, timeout=120)
         except (OSError, subprocess.TimeoutExpired):
             pass
-        candidates = sorted(Path(directory).glob("*.vtt"))
-        if candidates:
+        for path in sorted(Path(directory).glob("*.json3")):
             try:
-                transcript = clean_vtt(
-                    candidates[0].read_text(encoding="utf-8", errors="ignore")
-                )
-                if transcript:
-                    return transcript_result(transcript, "yt-dlp", with_metadata)
-            except OSError:
-                pass
+                events = json.loads(path.read_text(encoding="utf-8"))["events"]
+                rows = [{"text": "".join(part.get("utf8", "") for part in e.get("segs", [])),
+                         "start": e.get("tStartMs"), "duration": e.get("dDurationMs")} for e in events]
+                bundle = caption_bundle(rows, "yt-dlp", scale=1000)
+                if bundle["segments"]:
+                    return bundle if with_metadata else bundle["text"]
+                if bundle["text"]:
+                    fallback = fallback or bundle
+            except (ValueError, OSError, TypeError, KeyError):
+                continue
 
-    # GitHub Actions cloud IPs are commonly blocked by YouTube. Use a free
-    # hosted transcript endpoint before trying direct YouTube access again.
-    if video_id:
-        hosted_url = "https://api.freetranscriptapi.com/v1/transcript?" + urllib.parse.urlencode(
-            {"video_url": video_id, "lang": "en"}
-        )
-        try:
-            data = json.loads(http_get(hosted_url, timeout=30).decode("utf-8"))
-            snippets = data.get("transcript", [])
-            transcript = " ".join(
-                str(snippet.get("text", "")).strip()
-                for snippet in snippets
-                if isinstance(snippet, dict) and str(snippet.get("text", "")).strip()
-            )
-            if transcript:
-                return transcript_result(transcript, "freetranscriptapi.com", with_metadata)
-        except Exception:
-            pass
-
-    # yt-dlp can fail when YouTube rejects a player client even though the
-    # transcript endpoint still exposes auto-generated captions.
     if video_id:
         try:
             from youtube_transcript_api import YouTubeTranscriptApi
-
-            snippets = YouTubeTranscriptApi().fetch(video_id, languages=["en"])
-            transcript = " ".join(
-                str(snippet.text).strip()
-                for snippet in snippets
-                if str(snippet.text).strip()
-            )
-            return transcript_result(transcript, "youtube-transcript-api", with_metadata)
+            track = YouTubeTranscriptApi().fetch(video_id, languages=["en"])
+            bundle = caption_bundle(track.to_raw_data(), "youtube-transcript-api",
+                                    language=track.language_code, generated=track.is_generated)
+            if bundle["segments"]:
+                return bundle if with_metadata else bundle["text"]
+            if bundle["text"]:
+                fallback = fallback or bundle
         except Exception:
             pass
+    if fallback:
+        return fallback if with_metadata else fallback["text"]
     return transcript_result("", None, with_metadata)
 
 
