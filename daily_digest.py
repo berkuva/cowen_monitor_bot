@@ -132,6 +132,91 @@ def sentiment(today):
     return value, text + " 출처  https://alternative.me/crypto/fear-and-greed-index/"
 
 
+WHALE_ADDRESSES = "https://algoros.ai/data/addresses-1k-btc.json"
+# Manually checked against the caption at 346.494s; later explicit readings supersede it.
+WHALE_BASELINE = ("2026-12-04T23:14:51+00:00", "0.602", "RXdyoj1V_mA", 346)
+WHALE_READING = re.compile(
+    r"\b(?:bitcoin |btc )?whale activity score(?: right now| today| currently)? "
+    r"(?:is|sits|stands)(?: currently| now| right now| today)?(?: at)? (0\.\d{1,4})"
+    r"(?![\d%])(?=[.!?,;](?:\s|$)|$)", re.I)
+
+
+def cowen_whale_reading(root, as_of):
+    published, value, video_id, seconds = WHALE_BASELINE
+    catalog = json.loads((root / "catalog.json").read_text())
+    known = {v["id"]: v for group in catalog["groups"].values() for v in group}
+    for v in sorted(known.values(), key=lambda v: v.get("published") or "", reverse=True):
+        when = v.get("published") or ""
+        if when[:10] < published[:10]:
+            break
+        if (when <= published or v["id"] == video_id or when[:10] > as_of.isoformat()
+                or not re.search(r"\b(?:bitcoin|btc|whale)\b", v.get("title") or "", re.I)):
+            continue
+        path = root / "records" / (v["id"] + ".json")
+        if not path.is_file():
+            continue
+        record = json.loads(path.read_text())
+        if record.get("speaker_filter", {}).get("label") != "ben_solo":
+            continue
+        captions = record["transcript"]
+        segments = captions.get("segments") or []
+        parts = [str(s["text"]).strip() for s in segments]
+        text = " ".join(parts) if parts else captions.get("text", "")
+        for match in WHALE_READING.finditer(text):
+            # Discard retrospective, hypothetical and quoted readings in the same sentence.
+            prefix = re.split(r"[.!?]", text[max(0,match.start()-180):match.start()])[-1]
+            if re.search(r'\b(?:if|when|was|were|back in|last year|last week|yesterday|in 20\d\d|imagine|suppose)\b|["“]', prefix, re.I):
+                continue
+            at = None
+            pos = 0
+            for segment, part in zip(segments, parts):
+                pos += len(part) + 1
+                if pos > match.start():
+                    start = segment.get("start")
+                    if isinstance(start, (int, float)) and math.isfinite(start) and start >= 0:
+                        at = int(start)
+                    break
+            return when, match[1], v["id"], at
+    return WHALE_BASELINE
+
+
+def whale_section(root, today):
+    try:
+        published, value, vid, at = cowen_whale_reading(root, today)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        published, value, vid, at = WHALE_BASELINE
+    if len(published) > 10:
+        observed = datetime.fromisoformat(published.replace("Z", "+00:00")).astimezone(KST)
+        source_day = observed.strftime("%Y-%m-%d 한국시간")
+    else:
+        source_day = published + " UTC"
+    link = f"https://www.youtube.com/watch?v={vid}"
+    if at is not None:
+        link += f"&t={at}s"
+    score = (f"코웬의 고래 활동 종합 점수 {value} · {source_day} 공개 영상에서 확인한 값입니다. "
+             f"새 수치가 확인될 때까지 발언 날짜를 함께 표시합니다.\n{link}")
+    try:
+        data = fetch(WHALE_ADDRESSES)
+        if data["name"] != "addresses-1k-btc" or data.get("sample") is not False:
+            raise ValueError("Unexpected address series")
+        counts = {date.fromisoformat(day): count for day, _, count in data["points"]
+                  if type(count) is int and count >= 0 and day < today.isoformat()}
+        last = max(counts)
+        count = counts[last]
+        note = f"{last} UTC 마감 기준 1,000 BTC 이상 보유 주소 {count:,}개"
+        if (today - last).days > 2:
+            note += " (갱신 지연)"
+        for days, label in ((1, "전일"), (7, "7일 전")):
+            past = counts.get(last - timedelta(days=days))
+            if past is not None:
+                note += f" · {label} 대비 {count-past:+,}개"
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        note = "1,000 BTC 이상 보유 주소 수는 이번 발송에서 확인할 수 없습니다."
+    return ("비트코인 고래 활동\n" + score + "\n" + note +
+            "\n주소 수에는 거래소·수탁 주소가 포함될 수 있습니다. 주소 수 증감만으로 매수·매도 방향을 단정하기 어렵습니다."
+            "\n온체인 출처  https://algoros.ai/metrics/addresses-1k-btc/")
+
+
 def daily_candidate(trend, analog, mood, views):
     side = 1 if trend == "BUY" else -1 if trend == "SELL" else 0
     if not side or side != analog:
@@ -326,7 +411,7 @@ def run(root, preview=False):
     except (OSError, ValueError, KeyError, TypeError):
         exit_plan = "블록 정보를 확인할 수 없어 2028년 사이클의 분할 매도 완료 점검일을 유보합니다."
     body = "\n\n".join([headline, checklist, estimate, exit_plan, f"오늘의 관찰 결과 · {raw}\n{reason}", "현물 시장과 위험\n" + report,
-                       "시장 심리\n" + mood_note, "앞으로 7일·30일의 시나리오\n" + scenarios + "\n" + levels,
+                       "시장 심리\n" + mood_note, whale_section(root, market_day), "앞으로 7일·30일의 시나리오\n" + scenarios + "\n" + levels,
                        "코웬의 최근 비트코인 발언 · 최신 영상순\n" + comments,
                        "판단 기준 · 가격 추세와 두 기간의 유사 사례(각각 70% 이상)가 일치해야 합니다. "
                        "심리 지수와 코웬의 최근 단기 발언은 반대 신호를 점검하는 데 사용합니다. "

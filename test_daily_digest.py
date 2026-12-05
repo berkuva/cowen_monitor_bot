@@ -1,9 +1,11 @@
 import unittest
 from datetime import date, datetime, timedelta, timezone
+import json
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest.mock import patch
 
-from daily_digest import confirmation_clock, readiness, historical_buy_timing, analogs, daily_candidate, features, market, stabilize
+from daily_digest import whale_section, cowen_whale_reading, confirmation_clock, readiness, historical_buy_timing, analogs, daily_candidate, features, market, stabilize
 from digest_evidence import cowen_context
 
 
@@ -83,6 +85,35 @@ class DigestTest(unittest.TestCase):
         state = {"signal":"HODL","since":today.isoformat()}
         self.assertIn("산출하기 어렵", historical_buy_timing(prices, anchors, today, state))
         self.assertIn("2026-12-06", historical_buy_timing(prices, anchors[:5], today, state))
+
+    def test_whale_score_requires_current_composite_reading(self):
+        day = date(2026, 12, 9)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "records").mkdir()
+            video = {"id":"new", "published":"2026-12-08T01:02:03+00:00", "title":"Bitcoin update"}
+            (root / "catalog.json").write_text(json.dumps({"groups":{"recent":[video]}}))
+            record = {"speaker_filter":{"label":"ben_solo"}, "transcript":{"segments":[
+                {"start":12, "text":"Last week the whale activity score was at 0.9."},
+                {"start":24, "text":"The exchange activity score is at 0.82."}]}}
+            path = root / "records/new.json"
+            path.write_text(json.dumps(record))
+            self.assertEqual(cowen_whale_reading(root, day)[1], "0.602")
+            record["transcript"]["segments"].append({"start":39.6, "text":"The whale activity score is currently at 0.65."})
+            path.write_text(json.dumps(record))
+            self.assertEqual(cowen_whale_reading(root, day)[1:], ("0.65", "new", 39))
+
+    def test_daily_large_addresses_exclude_partial_day_and_handle_outage(self):
+        data = {"name":"addresses-1k-btc", "sample":False, "points":[
+            ["2026-11-27", 50000, 1990], ["2026-12-03", 50000, 2000],
+            ["2026-12-04", 50000, 2005], ["2026-12-05", 50000, 8888]]}
+        with TemporaryDirectory() as directory:
+            with patch("daily_digest.fetch", return_value=data):
+                text = whale_section(Path(directory), date(2026,12,5))
+                for value in ("2,005개", "전일 대비 +5개", "7일 전 대비 +15개", "0.602", "t=346s"):
+                    self.assertIn(value, text)
+            with patch("daily_digest.fetch", side_effect=OSError):
+                self.assertIn("확인할 수 없습니다", whale_section(Path(directory), date(2026,12,5)))
 
     def test_unsupported_quote_excluded(self):
         video = {"id":"test","title":"Bitcoin","published":"2026-11-28","age":1,
