@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -51,3 +52,33 @@ class BottomWatchTest(TestCase):
             mail = Mock(return_value=True)
             self.assertEqual(self.run_market(Path(tmp), prices, mail), "watching")
             mail.assert_not_called()
+
+    def test_existing_alert_break_retry_and_rearm_repeatedly(self):
+        base = 40810.66
+        prices = [(base, 45_000)] * 25
+        with TemporaryDirectory() as tmp:
+            root, mail = Path(tmp), Mock(return_value=True)
+            path = root / "btc-cycle-bottom-2025.json"
+            path.write_text(json.dumps(dict(through=START+24*HOUR, low=base,
+                                            low_hour=START, smtp_accepted_at="existing receipt")))
+            self.run_market(root, prices, mail, current_low=base)
+            mail.assert_not_called()
+            mail.return_value = False
+            with self.assertRaises(RuntimeError):
+                self.run_market(root, prices, mail, current_low=base-.01)
+            self.assertIn("smtp_accepted_at", json.loads(path.read_text()))
+            mail.return_value = True
+            self.assertEqual(self.run_market(root, prices, mail, current_low=base-.01), "invalidation accepted")
+            self.assertEqual(mail.call_args_list[0].kwargs, mail.call_args_list[1].kwargs)
+            # The same live candle, followed by an even lower low on its close.
+            self.run_market(root, prices, mail, current_low=base-.01)
+            prices += [(39_000, 40_000)] + [(44_000, 45_000)] * 48
+            self.assertEqual(self.run_market(root, prices, mail), "SMTP accepted")
+            self.run_market(root, prices, mail)
+            # A later poll catches a breach in an already closed candle despite recovery.
+            prices += [(38_000, 45_000), (44_000, 45_000)]
+            self.assertEqual(self.run_market(root, prices, mail), "invalidation accepted")
+            self.assertEqual([c.args[1] for c in mail.call_args_list[1:]],
+                             ["비트코인 저점 후보 무효화", "비트코인 새 저점 후보 포착", "비트코인 저점 후보 무효화"])
+            self.assertEqual(json.loads(path.read_text())["low"], 38_000)
+            self.assertEqual(len({c.kwargs["message_id"] for c in mail.call_args_list[1:]}), 3)

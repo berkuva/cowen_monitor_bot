@@ -1,4 +1,4 @@
-"""One Korean email for a supported low in the post-October-2025 BTC cycle."""
+"""Monitor supported BTC lows, their invalidations and subsequent recoveries."""
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -36,9 +36,8 @@ def advance(state, hour, low, close):
 def check(root, fetch, send_mail, now=None):
     path = root / "btc-cycle-bottom-2025.json"
     saved = json.loads(path.read_text()) if path.exists() else {}
-    if saved.get("smtp_accepted_at"):
-        return "already delivered"
     state = dict(saved)
+    result = "watching"
     now = now or datetime.now(timezone.utc)
     current = int(now.timestamp()) // HOUR * HOUR
     first = state.get("through", START - HOUR) + HOUR
@@ -55,13 +54,36 @@ def check(root, fetch, send_mail, now=None):
             positive(row[5])  # Ignore placeholder candles with zero trading volume.
             if not low <= close <= high:
                 raise ValueError("Invalid BTC candle")
+            # The existing checkpoint's SMTP receipt identifies the active candidate.
+            if state.get("smtp_accepted_at"):
+                base = state["low"]
+                if low >= base:
+                    if hour < current:
+                        state["through"] = hour
+                    continue
+                when = datetime.fromtimestamp(hour, KST)
+                body = (f"기존 저점 후보 ${base:,.2f}가 무효화됐습니다.\n"
+                        f"Coinbase BTC-USD에서 {when:%Y-%m-%d %H}시 시간봉 저가가 "
+                        f"${low:,.2f}로 기존 후보를 밑돌았습니다 (한국시간).\n"
+                        "더 낮아진 가격을 추적하고, 새 저점에서 반등 조건이 충족되면 다시 알려드립니다.\n"
+                        f"시세 출처 {BTC}/candles?granularity=3600")
+                if not send_mail(body, "비트코인 저점 후보 무효화",
+                                 message_id=f"<btc-bottom-break-{state['low_hour']}@cowen-monitor.local>"):
+                    raise RuntimeError("Bottom invalidation email not configured")
+                state.pop("smtp_accepted_at")
+                state.update(previous_low=base, low=low, low_hour=hour, rebound=False,
+                             retest=None, held=0, strong=0)
+                # Persist the receipt before subsequent candle reads or candidate delivery.
+                write_json(path, state)
+                result = "invalidation accepted"
             if hour == current:
                 live_low = low
             else:
                 advance(state, hour, low, close)
 
-    result = "watching"
-    if "low" in state and live_low > state["low"] and current - state["low_hour"] >= 24 * HOUR:
+    if state.get("smtp_accepted_at"):
+        result = "already delivered"
+    elif "low" in state and live_low > state["low"] and current - state["low_hour"] >= 24 * HOUR:
         retested = state["held"] >= 2
         sustained = state["strong"] >= 48
         if retested or sustained:
@@ -85,8 +107,12 @@ def check(root, fetch, send_mail, now=None):
                         "https://www.youtube.com/watch?v=7Y5evXvChrM&t=1526s\n"
                         "https://www.youtube.com/watch?v=7Y5evXvChrM&t=4476s\n"
                         f"시세 출처 {BTC}/ticker")
-                if not send_mail(body, "비트코인 사이클 저점 후보 포착",
-                                 message_id="<btc-cycle-bottom-2025-10@cowen-monitor.local>"):
+                subject = "비트코인 사이클 저점 후보 포착"
+                if "previous_low" in state:
+                    subject = "비트코인 새 저점 후보 포착"
+                    body = f"직전 무효화된 후보 ${state['previous_low']:,.2f}\n\n" + body
+                if not send_mail(body, subject,
+                                 message_id=f"<btc-bottom-candidate-{state['low_hour']}@cowen-monitor.local>"):
                     raise RuntimeError("Bottom alert email not configured")
                 state["smtp_accepted_at"] = trade.isoformat()
                 result = "SMTP accepted"
