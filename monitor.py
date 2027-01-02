@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import argparse
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 import email.message
 import json
 import math
@@ -400,9 +402,39 @@ def ensure_notification_destination() -> None:
         )
 
 
-def main() -> int:
-    videos = fetch_feed()
-    if not videos:
+def deliver_summary(text, video, archive, record):
+    """Try email first and remember each successful delivery across retries."""
+    email_delivered = bool(record and record["email"].get("sent_at"))
+    telegram_delivered = bool(record and record.get("telegram_sent_at"))
+    errors = []
+    if not email_delivered:
+        try:
+            email_delivered = send_email(text, video, archive=archive)
+        except Exception as error:
+            errors.append(error)
+        if email_delivered and record:
+            record["email"]["sent_at"] = now()
+            archive.save(record)
+    if not telegram_delivered:
+        try:
+            telegram_delivered = send_telegram(text)
+        except Exception as error:
+            errors.append(error)
+        if telegram_delivered and record:
+            record["telegram_sent_at"] = now()
+            archive.save(record)
+    if errors:
+        raise errors[0]
+    if not (email_delivered or telegram_delivered):
+        raise RuntimeError("No summary notification was delivered")
+    if record:
+        record["live_notification_delivered"] = True
+        archive.save(record)
+
+
+def main(*, archived_only=False) -> int:
+    videos = [] if archived_only else fetch_feed()
+    if not archived_only and not videos:
         raise RuntimeError("YouTube RSS feed returned no videos")
 
     state = load_state()
@@ -411,7 +443,7 @@ def main() -> int:
     seen_ids = list(dict.fromkeys(str(item) for item in state.get("seen_ids", [])))
     seen_set = set(seen_ids)
 
-    if not seen_ids and os.getenv("SEND_LATEST_ON_FIRST_RUN", "false").lower() != "true":
+    if videos and not seen_ids and os.getenv("SEND_LATEST_ON_FIRST_RUN", "false").lower() != "true":
         state["seen_ids"] = [videos[0]["id"]]
         save_state(state)
         print(f"Initialized state at latest video: {videos[0]['id']}")
@@ -426,10 +458,10 @@ def main() -> int:
     for video_id in list(pending):
         if video_id in seen_set or video_id in skipped:
             pending.pop(video_id)
-    if archive:
+    if archive and not archived_only:
         merge_recent(archive.root, [*videos, *pending.values()])
     save_state(state)  # Retain uploads even after they leave the short RSS feed.
-    new_videos = sorted(pending.values(), key=lambda v: v.get("published") or "")
+    new_videos = sorted(pending.values(), key=lambda v: v.get("published") or "", reverse=True)
     if not new_videos:
         print("No new Benjamin Cowen videos.")
         return 0
@@ -439,65 +471,80 @@ def main() -> int:
     except RuntimeError:
         notifications_enabled = False
     failed = False
-    for video in new_videos:
-        try:
-            if archive and speaker_policy.enabled(archive.root):
-                policy = speaker_policy.load_policy(archive.root)
-                excluded = speaker_policy.metadata_decision(video)
-                if excluded or video["id"] in policy["removed"]:
-                    if excluded:
-                        speaker_policy.exclude(archive.root, video, excluded["reason"])
-                    skipped.add(video["id"])
-                    pending.pop(video["id"], None)
-                    state["speaker_filtered_ids"] = sorted(skipped)
-                    save_state(state)
+    # Caption downloads can block independently. Process each completed result
+    # on this thread so archive updates and emails never race each other.
+    with ThreadPoolExecutor(max_workers=3) as downloads:
+        jobs = {}
+        for video in new_videos:
+            try:
+                if archive and speaker_policy.enabled(archive.root):
+                    policy = speaker_policy.load_policy(archive.root)
+                    excluded = speaker_policy.metadata_decision(video)
+                    if excluded or video["id"] in policy["removed"]:
+                        if excluded:
+                            speaker_policy.exclude(archive.root, video, excluded["reason"])
+                        skipped.add(video["id"])
+                        pending.pop(video["id"], None)
+                        state["speaker_filtered_ids"] = sorted(skipped)
+                        save_state(state)
+                        continue
+                    if (archive.root / "speaker-review" / "records" / (video["id"] + ".json")).exists():
+                        continue
+                cached = archive.get(video["id"]) if archive else None
+                if cached:
+                    task = Future()
+                    task.set_result(cached["transcript"])
+                elif archived_only:
                     continue
-                if (archive.root / "speaker-review" / "records" / (video["id"] + ".json")).exists():
-                    continue
-            cached = archive.get(video["id"]) if archive else None
-            bundle = cached["transcript"] if cached else get_transcript(video["url"], with_metadata=True)
-            transcript = bundle["text"]
-            if not transcript.strip():
-                print(f"Transcript unavailable for {video['id']}; kept in the durable upload queue.")
-                continue
-            if archive and not speaker_policy.admit(archive.root, video, bundle):
-                continue
-            # Save the complete eligible transcript BEFORE generation/delivery.
-            # A Gemini or SMTP outage cannot discard the source or lose its ID.
-            record = cached or (archive.create(video, bundle, None, None) if archive else None)
-            if not notifications_enabled:
+                else:
+                    task = downloads.submit(get_transcript, video["url"], with_metadata=True)
+                jobs[task] = (video, cached)
+            except Exception as error:
                 failed = True
-                continue
-            cached_summary = record.get("summary", {}).get("text") if record else None
-            summary = cached_summary or summarize(video, transcript)
-            text = notification_text(video, summary)
-            if archive:
-                record["summary"].update(text=summary, model=MODEL, generated_at=now())
-                record["email"]["body"] = text
-                archive.save(record)
-            delivered = send_telegram(text)
-            email_delivered = send_email(text, video, archive=archive)
-            if not (email_delivered or delivered):
-                raise RuntimeError("No summary notification was delivered")
-            if archive:
-                record["email"]["sent_at"] = now() if email_delivered else None
-                record["live_notification_delivered"] = True
-                archive.save(record)
-            seen_ids.append(video["id"])
-            pending.pop(video["id"], None)
-            state["seen_ids"] = seen_ids[-50:]
-            save_state(state)
-            print(f"Sent summary for {video['id']}: {video['title']}")
-        except Exception as error:
-            failed = True
-            print(f"Upload {video['id']} remains pending: {type(error).__name__}", flush=True)
+                print(f"Upload {video['id']} remains pending: {type(error).__name__}", flush=True)
+
+        for task in as_completed(jobs):
+            video, cached = jobs[task]
+            try:
+                if not (cached and cached.get("live_notification_delivered")):
+                    bundle = task.result()
+                    transcript = bundle["text"]
+                    if not transcript.strip():
+                        print(f"Transcript unavailable for {video['id']}; kept in the durable upload queue.")
+                        continue
+                    if archive and not speaker_policy.admit(archive.root, video, bundle):
+                        continue
+                    # Store the source before generating or delivering its summary.
+                    record = cached or (archive.create(video, bundle, None, None) if archive else None)
+                    if not notifications_enabled:
+                        failed = True
+                        continue
+                    cached_summary = record.get("summary", {}).get("text") if record else None
+                    summary = cached_summary or summarize(video, transcript)
+                    text = notification_text(video, summary)
+                    if record and not cached_summary:
+                        record["summary"].update(text=summary, model=MODEL, generated_at=now())
+                        record["email"]["body"] = text
+                        archive.save(record)
+                    deliver_summary(text, video, archive, record)
+                    print(f"Sent summary for {video['id']}: {video['title']}")
+                seen_ids.append(video["id"])
+                pending.pop(video["id"], None)
+                state["seen_ids"] = seen_ids[-50:]
+                save_state(state)
+            except Exception as error:
+                failed = True
+                print(f"Upload {video['id']} remains pending: {type(error).__name__}", flush=True)
     save_state(state)
     return 1 if failed else 0
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archived-only", action="store_true",
+                        help="Send pending summaries for transcripts admitted to the archive in this run")
     try:
-        raise SystemExit(main())
+        raise SystemExit(main(archived_only=parser.parse_args().archived_only))
     except Exception as error:  # keep the workflow log useful
         print(f"ERROR: {error}", file=sys.stderr)
         raise
